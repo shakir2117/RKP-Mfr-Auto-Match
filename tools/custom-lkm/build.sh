@@ -284,6 +284,36 @@ build_config() {
       warn "Some of the phone's config did not survive this toolchain (first ones: $(echo "$CONFIG_CHANGED" | head -n 5 | tr '\n' ' ')). If the object does not load, set TOOLCHAIN to the exact clang revision."
     fi
   fi
+  # The phone's config keeps the absolute whitelist path from the kernel CI
+  # runner that built it. That file is not here. The Pixel 4.19 tree ships the
+  # same list as android/abi_gki_aarch64_redbull; flatten it and point the
+  # config at the copy, or modules_prepare stops with "whitelist file not found".
+  local wl src raw n
+  wl=$(sed -n 's/^CONFIG_UNUSED_KSYMS_WHITELIST=//p' "$O/.config" | head -n 1 | tr -d '"')
+  [[ -n "$wl" ]] || return 0
+  [[ "$wl" == /* ]] || wl="$KSRC/$wl"
+  [[ -f "$wl" ]] && return 0
+  src="$KSRC/android/abi_gki_aarch64_redbull"
+  [[ -f "$src" ]] || die "KMI whitelist is missing ($(basename "$wl")), and $src is not in this kernel source"
+  raw="$O/abi_symbollist.raw"
+  n=$(python3 - "$src" "$raw" << 'PY'
+import configparser, sys
+sl = configparser.ConfigParser(allow_no_value=True, strict=False)
+sl.optionxform = str
+with open(sys.argv[1]) as fh:
+    sl.read_file(fh)
+ksyms = set()
+for section in sl.sections():
+    if section.endswith(("whitelist", "symbol_list")):
+        ksyms.update(sl[section])
+with open(sys.argv[2], "w") as out:
+    out.write("\n".join(sorted(ksyms)) + "\n")
+print(len(ksyms))
+PY
+)
+  "$KSRC/scripts/config" --file "$O/.config" --set-str UNUSED_KSYMS_WHITELIST "$raw"
+  make -s -C "$KSRC" O="$O" "${MAKEV[@]}" olddefconfig >/dev/null
+  note "KMI whitelist was not on this runner; using $src ($n symbols)"
 }
 
 build_module() {
